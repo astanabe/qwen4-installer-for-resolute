@@ -5,8 +5,9 @@
 #   bash install-qwen4.sh --uninstall   uninstall
 #
 # Sets up llama.cpp's llama-server with a Qwen4-35B-A3B GGUF quantization as the systemd
-# service qwen4.service.  llama-server is the only component: it serves the chat page, the
-# OpenAI-compatible API and the Anthropic-compatible API on one TCP port.
+# service qwen4.service, and an nginx site in front of it.  llama-server provides the chat
+# page, the OpenAI-compatible API and the Anthropic-compatible API; it listens on a UNIX
+# socket only, and nginx is the only part that other hosts can reach.
 #
 # See README.md or --help for the options.
 
@@ -17,10 +18,13 @@ readonly QWEN4INS_APP_NAME="qwen4"
 readonly QWEN4INS_CONF_DIR="/etc/$QWEN4INS_APP_NAME"
 readonly QWEN4INS_CONF_FILE="$QWEN4INS_CONF_DIR/install.conf"
 readonly QWEN4INS_ENV_FILE="$QWEN4INS_CONF_DIR/llama-server.env"
+readonly QWEN4INS_NGINX_KEY_FILE="$QWEN4INS_CONF_DIR/nginx-key.conf"
 readonly QWEN4INS_UNIT="$QWEN4INS_APP_NAME.service"
 readonly QWEN4INS_UNIT_DIR="/etc/systemd/system"
-# llama-server also listens on a UNIX socket: the unit's own /health check uses it, so the
-# check does not depend on the addresses of the TCP port.
+readonly QWEN4INS_NGINX_SITE="/etc/nginx/sites-available/$QWEN4INS_APP_NAME"
+readonly QWEN4INS_NGINX_LINK="/etc/nginx/sites-enabled/$QWEN4INS_APP_NAME"
+# llama-server listens on this UNIX socket only, not on a TCP port: nginx and the unit's
+# own /health check connect to it.
 readonly QWEN4INS_RUN_DIR="/run/$QWEN4INS_APP_NAME-llama"
 readonly QWEN4INS_SOCKET="$QWEN4INS_RUN_DIR/llama.sock"
 readonly QWEN4INS_MARKER=".$QWEN4INS_APP_NAME-installation"
@@ -32,18 +36,18 @@ readonly QWEN4INS_EXCLUSIVE_UNITS="deepseek-maya.service glm-maya.service qwen-s
 # after it (it is "activating" until its model is loaded).
 readonly QWEN4INS_PLAMO_UNIT="plamo-3-translate-llama.service"
 
-readonly QWEN4INS_LLAMA_TAG="b13002"
+readonly QWEN4INS_LLAMA_TAG="b13007"
 readonly QWEN4INS_LLAMA_BASE_URL="https://github.com/ggml-org/llama.cpp/releases/download/$QWEN4INS_LLAMA_TAG"
 
 # Prebuilt llama.cpp archives: "<file> <sha256> <size>", one per line.
 declare -A QWEN4INS_LLAMA_ASSETS=(
-  [cpu]="llama-b13002-bin-ubuntu-x64.tar.gz 8d88cbbc5b1b9aa4071163146145c8099e3fb920c9b95dcb8c2efabc1f3a0bbf 23788288"
-  [vulkan]="llama-b13002-bin-ubuntu-vulkan-x64.tar.gz a29daa218a0d97d88371fbac51d4ec51be214bd6a807f77a3d18e497b825b3d1 36525023"
-  [cuda12]="llama-b13002-bin-ubuntu-cuda-12.8-x64.tar.gz 12aa55a7011aa37c88c930a0b990caa56f3a9e1748c90a7e6a7df8a15fef2914 229791621
-cudart-llama-b13002-bin-ubuntu-cuda-12.8-x64.tar.gz 7de28d03b83699b938857a14202398a1de6ad3ff879ba603896ee85b4a337fe9 594379498"
-  [cuda13]="llama-b13002-bin-ubuntu-cuda-13.5-x64.tar.gz 9e69ee183843667b93b3759cd0166ed93a7c19945d7765878d4a8218f86a9c15 233709969
-cudart-llama-b13002-bin-ubuntu-cuda-13.5-x64.tar.gz 65e315b985a086be5621bf0465bf54f3a0cb05d61442ab471b22ab051184c7c4 444080172"
-  [rocm]="llama-b13002-bin-ubuntu-rocm-10.0-x64.tar.gz c6af42ff8ff0b8d7de97d2cd8b0648a949ca4ee2402fd4f27c9cc043daddceee 306028357"
+  [cpu]="llama-b13007-bin-ubuntu-x64.tar.gz c6b8e8aae5298804cb811eee195a4424464351ad2fa172eecf504a0da86fd7f1 23787952"
+  [vulkan]="llama-b13007-bin-ubuntu-vulkan-x64.tar.gz 4370a434692765106f6be3f57992286e4193bd868c282ee99e82a6b2c7275379 36524330"
+  [cuda12]="llama-b13007-bin-ubuntu-cuda-12.8-x64.tar.gz 491c46237f3cb12574516cf42ec2ca99a927a5fa3e0be3ea1bfca5269b948ac7 229920444
+cudart-llama-b13007-bin-ubuntu-cuda-12.8-x64.tar.gz 79ec0a44829fa40ab885f6738d3e5ce7b51498715aa694043c457bd99cb1372a 594379618"
+  [cuda13]="llama-b13007-bin-ubuntu-cuda-13.5-x64.tar.gz 20443c109e2a6e966c44e4ee0b364fd2a163b6f57b5d4bec1251ea0bb2c1ddd4 233857736
+cudart-llama-b13007-bin-ubuntu-cuda-13.5-x64.tar.gz b157b80db86305720d3fe476aa610a0d131576ef608cc1e6cf53a40a6f968430 444079052"
+  [rocm]="llama-b13007-bin-ubuntu-rocm-10.0-x64.tar.gz 9dbe5e12591a8af57287aae9af45e107f5e9ad308a0478edc6a3f069fd8d5376 306057639"
 )
 declare -A QWEN4INS_BACKEND_DESC=(
   [cpu]="CPU only"
@@ -61,7 +65,7 @@ declare -A QWEN4INS_BACKEND_PACKAGES=(
   [cuda13]=""
   [rocm]="libhipblas3 librocblas5 libamdhip64-7"
 )
-readonly QWEN4INS_BASE_PACKAGES="curl ca-certificates iproute2 libgomp1 libssl3t64 libzstd1 zlib1g"
+readonly QWEN4INS_BASE_PACKAGES="nginx-full curl ca-certificates iproute2 libgomp1 libssl3t64 libzstd1 zlib1g"
 # CUDA 13 dropped the GPUs below this compute capability (times ten).
 readonly QWEN4INS_CUDA13_MIN_CAP=75
 
@@ -131,10 +135,10 @@ readonly QWEN4INS_EXTRA_MEM=$((2 * 1000 * 1000 * 1000))
 
 # Settings: KEY -> default.  Values come from options > environment > install.conf > default.
 # GPUS: empty = choose one GPU automatically (see gpu_ranked).
-readonly QWEN4INS_KEYS="DESTDIR USER MODEL QUANT BACKEND GPUS CTX_SIZE LLAMA_PORT EXPOSE_LLAMA INTERFACES KV MTP VISION"
+readonly QWEN4INS_KEYS="DESTDIR USER MODEL QUANT BACKEND GPUS CTX_SIZE WEB_PORT INTERFACES WEB_API_KEY KV MTP VISION"
 declare -A QWEN4INS_DEFAULT=(
   [DESTDIR]=/opt/qwen4 [USER]=qwen4 [MODEL]=35b-a3b [QUANT]=UD-Q4_K_XL [BACKEND]=""
-  [GPUS]="" [CTX_SIZE]=auto [LLAMA_PORT]=8080 [EXPOSE_LLAMA]=yes [INTERFACES]=all
+  [GPUS]="" [CTX_SIZE]=auto [WEB_PORT]=8080 [INTERFACES]=all [WEB_API_KEY]=no
   [KV]=f16 [MTP]=no [VISION]=no
 )
 declare -A QWEN4INS_ARG=() QWEN4INS_VAL=() QWEN4INS_SAVED=() QWEN4INS_FROM_USER=()
@@ -144,7 +148,8 @@ QWEN4INS_OPEN_PORTS=""   # yes/no: open the port in ufw; empty: ask when ufw is 
 QWEN4INS_INTERACTIVE=no
 [[ -t 0 ]] && QWEN4INS_INTERACTIVE=yes
 QWEN4INS_UFW_RULES=""    # ufw rules added by the installer: PORT (any interface) or PORT@INTERFACE
-QWEN4INS_API_KEY=""      # set by write_env_file when llama-server is exposed
+QWEN4INS_API_KEY=""      # set by write_key_files
+QWEN4INS_NGINX_GROUP="www-data"  # group of the nginx workers; set by detect_nginx_group
 QWEN4INS_N_CTX=""
 QWEN4INS_N_SLOTS=""
 QWEN4INS_GPU_LINES=""    # "using device ..." lines of llama-server; set by probe_gpus
@@ -162,8 +167,8 @@ Usage:
   sudo bash $(basename "$0") --uninstall   uninstall
 
 Installs llama.cpp's llama-server ($QWEN4INS_LLAMA_TAG) with $QWEN4INS_MODEL_NAME as the systemd
-service $QWEN4INS_UNIT: chat page, OpenAI-compatible API and Anthropic-compatible
-API on one port.
+service $QWEN4INS_UNIT behind nginx: chat page, OpenAI-compatible API and
+Anthropic-compatible API on one port.
 Values that are not given are asked interactively; when standard input is
 not a terminal, defaults are used.  Re-running updates the installation.
 
@@ -186,19 +191,18 @@ Options asked interactively when not given (environment variable in brackets):
   --ctx-size N|auto        context size in tokens, $QWEN4INS_MIN_CTX-$QWEN4INS_NATIVE_CTX [QWEN4_CTX_SIZE]
                            (default auto: the model maximum $QWEN4INS_NATIVE_CTX, reduced by
                            llama.cpp down to $QWEN4INS_FIT_CTX to fit the memory)
-  --llama-port PORT        llama-server port [QWEN4_LLAMA_PORT] (default ${QWEN4INS_DEFAULT[LLAMA_PORT]})
-  --expose-llama           let llama-server accept connections from other hosts,
-                           with a generated API key (default)
-  --no-expose-llama        let llama-server listen on 127.0.0.1 only, without an
-                           API key [QWEN4_EXPOSE_LLAMA=yes|no]
+  --web-port PORT          web server (nginx) port [QWEN4_WEB_PORT] (default ${QWEN4INS_DEFAULT[WEB_PORT]};
+                           when the port is in use, another one is asked for)
   --interfaces all|IF[,IF...]
-                           network interfaces on which llama-server accepts
-                           connections from other hosts [QWEN4_INTERFACES]
-                           (default all; asked when llama-server is exposed and
-                           two or more interfaces have addresses); 127.0.0.1
-                           always works
-  --open-ports             open the llama-server port in ufw when llama-server is
-                           exposed and ufw is active
+                           network interfaces on which the web server accepts
+                           connections from other hosts [QWEN4_INTERFACES] (default
+                           all; asked when two or more interfaces have addresses);
+                           127.0.0.1 always works
+  --web-api-key            require the API key for the web chat page
+  --no-web-api-key         do not require it (default) [QWEN4_WEB_API_KEY=yes|no]
+                           Coding agents and all other clients always need the
+                           API key.
+  --open-ports             open the web server port in ufw when ufw is active
   --no-open-ports          do not open the port in ufw [QWEN4_OPEN_PORTS=yes|no]
                            (default: ask when ufw is active)
 
@@ -362,15 +366,15 @@ parse_args() {
   while (($#)); do
     QWEN4INS_opt=$1
     case $QWEN4INS_opt in
-      --destdir|--user|--model|--quant|--backend|--gpus|--ctx-size|--llama-port|--interfaces|--kv)
+      --destdir|--user|--model|--quant|--backend|--gpus|--ctx-size|--web-port|--interfaces|--kv)
         (($# >= 2)) || die "$QWEN4INS_opt requires a value"
         QWEN4INS_key=${QWEN4INS_opt#--}; QWEN4INS_key=${QWEN4INS_key//-/_}; QWEN4INS_key=${QWEN4INS_key^^}
         QWEN4INS_ARG[$QWEN4INS_key]=$2; shift 2 ;;
-      --destdir=*|--user=*|--model=*|--quant=*|--backend=*|--gpus=*|--ctx-size=*|--llama-port=*|--interfaces=*|--kv=*)
+      --destdir=*|--user=*|--model=*|--quant=*|--backend=*|--gpus=*|--ctx-size=*|--web-port=*|--interfaces=*|--kv=*)
         QWEN4INS_key=${QWEN4INS_opt%%=*}; QWEN4INS_key=${QWEN4INS_key#--}; QWEN4INS_key=${QWEN4INS_key//-/_}; QWEN4INS_key=${QWEN4INS_key^^}
         QWEN4INS_ARG[$QWEN4INS_key]=${QWEN4INS_opt#*=}; shift ;;
-      --expose-llama) QWEN4INS_ARG[EXPOSE_LLAMA]=yes; shift ;;
-      --no-expose-llama) QWEN4INS_ARG[EXPOSE_LLAMA]=no; shift ;;
+      --web-api-key) QWEN4INS_ARG[WEB_API_KEY]=yes; shift ;;
+      --no-web-api-key) QWEN4INS_ARG[WEB_API_KEY]=no; shift ;;
       --mtp) QWEN4INS_ARG[MTP]=yes; shift ;;
       --no-mtp) QWEN4INS_ARG[MTP]=no; shift ;;
       --vision) QWEN4INS_ARG[VISION]=yes; shift ;;
@@ -416,7 +420,7 @@ resolve_values() {
     QWEN4INS_OPEN_PORTS=$(yesno "$QWEN4_OPEN_PORTS")
     [[ -n $QWEN4INS_OPEN_PORTS ]] || die "invalid value for QWEN4_OPEN_PORTS: $QWEN4_OPEN_PORTS (use yes or no)"
   fi
-  for QWEN4INS_key in EXPOSE_LLAMA MTP VISION; do
+  for QWEN4INS_key in WEB_API_KEY MTP VISION; do
     QWEN4INS_b=$(yesno "${QWEN4INS_VAL[$QWEN4INS_key]}")
     [[ -n $QWEN4INS_b ]] || die "invalid value for QWEN4_$QWEN4INS_key: ${QWEN4INS_VAL[$QWEN4INS_key]} (use yes or no)"
     QWEN4INS_VAL[$QWEN4INS_key]=$QWEN4INS_b
@@ -835,21 +839,20 @@ prompt_gpus() {
 
 # ------------------------------------------------------- network interfaces
 #
-# llama-server cannot bind to an interface, so the selected interfaces are turned into
-# their current IPv4 addresses when the unit is written (re-run the installer if an
-# address changes).  127.0.0.1 is always included so that local clients and the smoke
-# test keep working.  ufw rules are limited with "in on IF".  The interfaces matter only
-# when llama-server is exposed.
+# nginx cannot bind to an interface, so the selected interfaces are turned into their
+# current addresses when the configuration is written (re-run the installer if an address
+# changes).  127.0.0.1 (and ::1) are always included so that local clients and the test at
+# the end keep working.  ufw rules are limited with "in on IF".
 
-# Print "interface<TAB>address address ..." for each interface with a global IPv4 address
-# (container and VM bridges excluded).
+# Print "interface<TAB>address address ..." for each interface with a global address
+# (container and VM bridges excluded; temporary/deprecated IPv6 addresses skipped).
 net_interfaces() {
   local QWEN4INS_out QWEN4INS_ifc QWEN4INS_fam QWEN4INS_addr QWEN4INS_rest QWEN4INS_order=()
   local -A QWEN4INS_addrs=()
-  QWEN4INS_out=$(ip -4 -o addr show scope global 2>/dev/null || true)
+  QWEN4INS_out=$(ip -o addr show scope global 2>/dev/null || true)
   while read -r _ QWEN4INS_ifc QWEN4INS_fam QWEN4INS_addr QWEN4INS_rest; do
-    [[ -n $QWEN4INS_ifc && $QWEN4INS_fam == inet ]] || continue
-    [[ $QWEN4INS_rest == *deprecated* || $QWEN4INS_rest == *tentative* ]] && continue
+    [[ -n $QWEN4INS_ifc && ( $QWEN4INS_fam == inet || $QWEN4INS_fam == inet6 ) ]] || continue
+    [[ $QWEN4INS_rest == *temporary* || $QWEN4INS_rest == *deprecated* || $QWEN4INS_rest == *tentative* ]] && continue
     QWEN4INS_ifc=${QWEN4INS_ifc%%@*}
     case $QWEN4INS_ifc in lo|docker*|br-*|veth*|virbr*|lxdbr*|cni*) continue ;; esac
     [[ -n ${QWEN4INS_addrs[$QWEN4INS_ifc]+x} ]] || QWEN4INS_order+=("$QWEN4INS_ifc")
@@ -873,8 +876,7 @@ listen_addresses() {
 
 interfaces_label() {
   local QWEN4INS_list QWEN4INS_ifc QWEN4INS_out=""
-  if [[ ${QWEN4INS_VAL[EXPOSE_LLAMA]} != yes ]]; then echo "127.0.0.1 only"; return 0; fi
-  if [[ ${QWEN4INS_VAL[INTERFACES]} == all ]]; then echo "all interfaces (0.0.0.0)"; return 0; fi
+  if [[ ${QWEN4INS_VAL[INTERFACES]} == all ]]; then echo "all"; return 0; fi
   QWEN4INS_list=$(net_interfaces)
   for QWEN4INS_ifc in ${QWEN4INS_VAL[INTERFACES]//,/ }; do
     QWEN4INS_out+="${QWEN4INS_out:+, }$QWEN4INS_ifc ($(awk -F '\t' -v i="$QWEN4INS_ifc" '$1 == i {gsub(/ /, ", ", $2); print $2}' <<<"$QWEN4INS_list"))"
@@ -884,16 +886,13 @@ interfaces_label() {
 
 validate_interfaces() {
   local QWEN4INS_v=${QWEN4INS_VAL[INTERFACES]} QWEN4INS_list QWEN4INS_ifc QWEN4INS_out=()
-  if [[ ${QWEN4INS_VAL[EXPOSE_LLAMA]} != yes && -n ${QWEN4INS_FROM_USER[INTERFACES]:-} ]]; then
-    warn "--interfaces has no effect while llama-server is not exposed (--no-expose-llama)"
-  fi
   if [[ -z $QWEN4INS_v || ${QWEN4INS_v,,} == all ]]; then QWEN4INS_VAL[INTERFACES]=all; return 0; fi
   QWEN4INS_list=$(net_interfaces | cut -f1)
   for QWEN4INS_ifc in ${QWEN4INS_v//,/ }; do
     [[ $QWEN4INS_ifc =~ ^[A-Za-z0-9_.:-]{1,15}$ ]] || die "invalid interface name: $QWEN4INS_ifc"
     if ! grep -qxF "$QWEN4INS_ifc" <<<"$QWEN4INS_list"; then
       if [[ -n ${QWEN4INS_FROM_USER[INTERFACES]:-} ]]; then
-        die "interface $QWEN4INS_ifc has no global IPv4 address (available: $(paste -sd' ' <<<"$QWEN4INS_list"))"
+        die "interface $QWEN4INS_ifc has no global address (available: $(paste -sd' ' <<<"$QWEN4INS_list"))"
       fi
       warn "the saved interface selection ($QWEN4INS_v) does not match this machine; listening on all interfaces"
       QWEN4INS_VAL[INTERFACES]=all; return 0
@@ -903,16 +902,15 @@ validate_interfaces() {
   QWEN4INS_VAL[INTERFACES]=$(IFS=,; echo "${QWEN4INS_out[*]}")
 }
 
-# Ask on which interfaces to accept connections when llama-server is exposed and two or
-# more have addresses.
+# Ask on which interfaces to accept connections when two or more have addresses.
 prompt_interfaces() {
   local QWEN4INS_list QWEN4INS_names=() QWEN4INS_ifc QWEN4INS_addrs QWEN4INS_i QWEN4INS_default="" QWEN4INS_answer QWEN4INS_tok QWEN4INS_sel=() QWEN4INS_ok
-  [[ ${QWEN4INS_VAL[EXPOSE_LLAMA]} == yes && -z ${QWEN4INS_FROM_USER[INTERFACES]:-} && $QWEN4INS_INTERACTIVE == yes ]] || return 0
+  [[ -z ${QWEN4INS_FROM_USER[INTERFACES]:-} && $QWEN4INS_INTERACTIVE == yes ]] || return 0
   QWEN4INS_list=$(net_interfaces)
   [[ -n $QWEN4INS_list ]] || return 0
   while IFS=$'\t' read -r QWEN4INS_ifc QWEN4INS_addrs; do QWEN4INS_names+=("$QWEN4INS_ifc"); done <<<"$QWEN4INS_list"
   ((${#QWEN4INS_names[@]} >= 2)) || return 0
-  echo "Network interfaces on which llama-server accepts connections from other hosts"
+  echo "Network interfaces on which the web server accepts connections from other hosts"
   echo "(127.0.0.1 is always available on this machine):"
   QWEN4INS_i=0
   while IFS=$'\t' read -r QWEN4INS_ifc QWEN4INS_addrs; do
@@ -928,6 +926,7 @@ prompt_interfaces() {
   fi
   while :; do
     read -r -p "Interfaces (all, or numbers such as 1,2) [$QWEN4INS_default]: " QWEN4INS_answer || die "no input"
+    QWEN4INS_answer=$(trim "$QWEN4INS_answer")
     QWEN4INS_answer=${QWEN4INS_answer:-$QWEN4INS_default}
     if [[ ${QWEN4INS_answer,,} == all ]]; then QWEN4INS_VAL[INTERFACES]=all; return 0; fi
     QWEN4INS_sel=(); QWEN4INS_ok=yes
@@ -949,10 +948,51 @@ prompt_interfaces() {
 
 # ------------------------------------------------------------------ prompts
 
+# port_number TEXT: print TEXT as a TCP port number (1-65535), or nothing if it is not one.
+port_number() {
+  [[ $1 =~ ^[0-9]{1,5}$ ]] || return 0
+  ((10#$1 >= 1 && 10#$1 <= 65535)) || return 0
+  echo $((10#$1))
+}
+
+# port_problem TEXT: print why TEXT cannot be the web server port; nothing if it can.
+# (web_port_in_use is with the other port checks under "preflight".)
+port_problem() {
+  local QWEN4INS_p
+  QWEN4INS_p=$(port_number "$1")
+  if [[ -z $QWEN4INS_p ]]; then
+    echo "invalid port number: $1"
+  elif web_port_in_use "$QWEN4INS_p"; then
+    echo "TCP port $QWEN4INS_p is already in use by $(port_holder "$QWEN4INS_p")"
+  fi
+}
+
+# prompt_port "prompt": ask for the web server port.  A port that cannot be used (held by
+# another program, not a port number) is not accepted: the installer says why and asks for
+# another one.
+prompt_port() {
+  local QWEN4INS_port=${QWEN4INS_VAL[WEB_PORT]} QWEN4INS_why QWEN4INS_answer QWEN4INS_asked=no
+  [[ -z ${QWEN4INS_FROM_USER[WEB_PORT]:-} && $QWEN4INS_INTERACTIVE == yes ]] || return 0
+  while :; do
+    QWEN4INS_why=$(port_problem "$QWEN4INS_port")
+    if [[ -z $QWEN4INS_why ]]; then
+      [[ $QWEN4INS_asked == no ]] || break
+      read -r -p "$1 [$QWEN4INS_port]: " QWEN4INS_answer || die "no input"
+    else
+      warn "$QWEN4INS_why"
+      read -r -p "$1 (specify another port): " QWEN4INS_answer || die "no input"
+    fi
+    QWEN4INS_asked=yes
+    QWEN4INS_answer=$(trim "$QWEN4INS_answer")
+    [[ -z $QWEN4INS_answer ]] || QWEN4INS_port=$QWEN4INS_answer
+  done
+  QWEN4INS_VAL[WEB_PORT]=$(port_number "$QWEN4INS_port")
+}
+
 # Ask for the values that were not given, in the order of the README.  The GPU question
 # depends on the backend, so the backend and the GPU selection are checked here, between
 # the questions; validate checks everything else.  Nothing is asked when standard input is
-# not a terminal (ask, ask_bool and prompt_gpus return at once).
+# not a terminal (ask, ask_bool, prompt_gpus and prompt_port return at once).
 prompt_values() {
   local QWEN4INS_vendors QWEN4INS_b QWEN4INS_q QWEN4INS_list=""
   ask DESTDIR "Install directory (becomes the home directory of the service user)"
@@ -973,8 +1013,8 @@ prompt_values() {
   validate_gpus
   prompt_gpus
   ask CTX_SIZE "Context size (auto = the model maximum $QWEN4INS_NATIVE_CTX, reduced down to $QWEN4INS_FIT_CTX to fit the memory; or $QWEN4INS_MIN_CTX-$QWEN4INS_NATIVE_CTX)"
-  ask LLAMA_PORT "llama-server port"
-  ask_bool EXPOSE_LLAMA "Expose llama-server to other hosts (an API key is generated and required)?"
+  prompt_port "Web server port"
+  ask_bool WEB_API_KEY "Require the API key for the web chat page (coding agents always need it)?"
 }
 
 # Check the values (the backend and the GPUs are checked in prompt_values).
@@ -1004,35 +1044,39 @@ validate() {
     ((QWEN4INS_VAL[CTX_SIZE] >= QWEN4INS_MIN_CTX && QWEN4INS_VAL[CTX_SIZE] <= QWEN4INS_NATIVE_CTX)) \
       || die "context size must be auto or between $QWEN4INS_MIN_CTX and $QWEN4INS_NATIVE_CTX"
   fi
-  [[ ${QWEN4INS_VAL[LLAMA_PORT]} =~ ^[0-9]{1,5}$ ]] || die "invalid port number: ${QWEN4INS_VAL[LLAMA_PORT]}"
-  QWEN4INS_VAL[LLAMA_PORT]=$((10#${QWEN4INS_VAL[LLAMA_PORT]}))
-  ((QWEN4INS_VAL[LLAMA_PORT] >= 1 && QWEN4INS_VAL[LLAMA_PORT] <= 65535)) || die "invalid port number: ${QWEN4INS_VAL[LLAMA_PORT]}"
+  [[ -n $(port_number "${QWEN4INS_VAL[WEB_PORT]}") ]] || die "invalid port number: ${QWEN4INS_VAL[WEB_PORT]}"
+  QWEN4INS_VAL[WEB_PORT]=$(port_number "${QWEN4INS_VAL[WEB_PORT]}")
   QWEN4INS_VAL[KV]=${QWEN4INS_VAL[KV],,}
   [[ " $QWEN4INS_KV_TYPES " == *" ${QWEN4INS_VAL[KV]} "* ]] || die "KV format must be one of: $QWEN4INS_KV_TYPES"
   validate_interfaces
 }
+
+key_label() { if [[ $1 == yes ]]; then echo "required"; else echo "not required"; fi; }
 
 show_summary() {
   local QWEN4INS_q=${QWEN4INS_VAL[QUANT]} QWEN4INS_others
   cat <<EOF
 
 Installation settings:
-  Install directory : ${QWEN4INS_VAL[DESTDIR]}
-  Service user      : ${QWEN4INS_VAL[USER]}
-  Model             : $QWEN4INS_MODEL_NAME $QWEN4INS_q (download $(gb "$(quant_size "$QWEN4INS_q" download)"): weights $(gb "$(quant_size "$QWEN4INS_q" weights)"), engram table $(gb "$(quant_size "$QWEN4INS_q" table)"))
-  llama.cpp         : $QWEN4INS_LLAMA_TAG, backend ${QWEN4INS_VAL[BACKEND]} (${QWEN4INS_BACKEND_DESC[${QWEN4INS_VAL[BACKEND]}]})
-  GPUs              : $(gpu_label)
-  Context size      : $(ctx_label)
-  KV format         : ${QWEN4INS_VAL[KV]}
-  MTP               : ${QWEN4INS_VAL[MTP]}
-  Vision            : ${QWEN4INS_VAL[VISION]}
-  llama-server      : port ${QWEN4INS_VAL[LLAMA_PORT]}, $([[ ${QWEN4INS_VAL[EXPOSE_LLAMA]} == yes ]] && echo "exposed to other hosts (API key required)" || echo "not exposed (no API key)")
-  Listen on         : $(interfaces_label)
-  Open port in ufw  : $(ufw_label)
+  Install directory    : ${QWEN4INS_VAL[DESTDIR]}
+  Service user         : ${QWEN4INS_VAL[USER]}
+  Model                : $QWEN4INS_MODEL_NAME $QWEN4INS_q (download $(gb "$(quant_size "$QWEN4INS_q" download)"): weights $(gb "$(quant_size "$QWEN4INS_q" weights)"), engram table $(gb "$(quant_size "$QWEN4INS_q" table)"))
+  llama.cpp            : $QWEN4INS_LLAMA_TAG, backend ${QWEN4INS_VAL[BACKEND]} (${QWEN4INS_BACKEND_DESC[${QWEN4INS_VAL[BACKEND]}]})
+  GPUs                 : $(gpu_label)
+  Context size         : $(ctx_label)
+  KV format            : ${QWEN4INS_VAL[KV]}
+  MTP                  : ${QWEN4INS_VAL[MTP]}
+  Vision               : ${QWEN4INS_VAL[VISION]}
+  Web server           : port ${QWEN4INS_VAL[WEB_PORT]} (nginx)
+  Listen on            : $(interfaces_label)
+  Open port in ufw     : $(ufw_label)
+  llama-server         : UNIX socket $QWEN4INS_SOCKET (reached through the web server only)
+  API key, web page    : $(key_label "${QWEN4INS_VAL[WEB_API_KEY]}")
+  API key, agents      : required (always)
 EOF
   QWEN4INS_others=$(exclusive_units_in_use | paste -sd, -)
   if [[ -n $QWEN4INS_others ]]; then
-    echo "  Other services    : ${QWEN4INS_others//,/, } will be stopped and disabled"
+    echo "  Other services       : ${QWEN4INS_others//,/, } will be stopped and disabled"
   fi
   echo
   if [[ $QWEN4INS_INTERACTIVE == yes && $QWEN4INS_ASSUME_YES != yes ]]; then
@@ -1072,6 +1116,24 @@ port_in_use_by_others() {
   return 1
 }
 
+# port_holder PORT: print the programs listening on TCP port PORT, e.g. "nginx (pid 812)"
+# (one process per program name).
+port_holder() {
+  local QWEN4INS_who
+  QWEN4INS_who=$(ss -Hltnp "sport = :$1" 2>/dev/null | grep -o '("[^"]*",pid=[0-9]*' | sed 's/^("//; s/",pid=/\t/' \
+    | awk -F '\t' '!seen[$1]++ {printf "%s%s (pid %s)", (n++ ? ", " : ""), $1, $2}' || true)
+  echo "${QWEN4INS_who:-another program}"
+}
+
+# web_port_in_use PORT: is PORT held by another program?  nginx may hold it only when it
+# was the web server port of this installation before (nginx is shared: on any other port
+# it listens for another site).
+web_port_in_use() {
+  local QWEN4INS_unit=""
+  [[ -f $QWEN4INS_NGINX_LINK && ${QWEN4INS_SAVED[WEB_PORT]:-} == "$1" ]] && QWEN4INS_unit=nginx.service
+  port_in_use_by_others "$1" "$QWEN4INS_unit"
+}
+
 existing_dir() {  # nearest existing ancestor of $1
   local QWEN4INS_d=$1
   while [[ ! -d $QWEN4INS_d ]]; do QWEN4INS_d=$(dirname "$QWEN4INS_d"); done
@@ -1101,8 +1163,11 @@ preflight() {
   local QWEN4INS_d=${QWEN4INS_VAL[DESTDIR]} QWEN4INS_u=${QWEN4INS_VAL[USER]} QWEN4INS_q=${QWEN4INS_VAL[QUANT]} QWEN4INS_b=${QWEN4INS_VAL[BACKEND]}
   local QWEN4INS_home QWEN4INS_need QWEN4INS_avail QWEN4INS_mem QWEN4INS_pid QWEN4INS_anon QWEN4INS_major QWEN4INS_devs="" QWEN4INS_vram=0 QWEN4INS_nsel=0 QWEN4INS_vram_all=0 QWEN4INS_nall=0 QWEN4INS_pci QWEN4INS_cap QWEN4INS_others QWEN4INS_text
   info "Checking prerequisites"
-  if port_in_use_by_others "${QWEN4INS_VAL[LLAMA_PORT]}" "$QWEN4INS_UNIT"; then
-    die "TCP port ${QWEN4INS_VAL[LLAMA_PORT]} is already in use: $(ss -Hltnp "sport = :${QWEN4INS_VAL[LLAMA_PORT]}" | head -n1)"
+  # The web port may be held by nginx only if it was ours before.  (Interactively it was
+  # already checked when it was asked; this is for a port given by option or taken without
+  # asking.)
+  if web_port_in_use "${QWEN4INS_VAL[WEB_PORT]}"; then
+    die "TCP port ${QWEN4INS_VAL[WEB_PORT]} is already in use by $(port_holder "${QWEN4INS_VAL[WEB_PORT]}"); specify another port with --web-port"
   fi
 
   # Existing destdir must be empty or a previous installation (uninstall removes it).
@@ -1307,29 +1372,31 @@ install_model() {
   fi
 }
 
-# The API key exists only when llama-server is exposed.  It is generated once and kept
-# across re-runs, also while llama-server is not exposed (the unit then does not read the
-# file), so that clients keep working when it is exposed again.
-write_env_file() {
+# llama-server always has an API key.  It is generated once and kept across re-runs, so
+# that clients keep working.  llama-server.env is read by systemd (EnvironmentFile) and
+# may be read by the service user; nginx-key.conf is included by the nginx site when the
+# web page works without the key, and defines $qwen4_bearer.
+# shellcheck disable=SC2016
+write_key_files() {
   local QWEN4INS_key=""
-  QWEN4INS_API_KEY=""
   install -d -m 0755 "$QWEN4INS_CONF_DIR"
-  [[ ${QWEN4INS_VAL[EXPOSE_LLAMA]} == yes ]] || return 0
-  if [[ -f $QWEN4INS_ENV_FILE ]]; then
-    QWEN4INS_key=$(sed -n 's/^LLAMA_API_KEY=//p;T;q' "$QWEN4INS_ENV_FILE")
-  fi
+  [[ ! -f $QWEN4INS_ENV_FILE ]] || QWEN4INS_key=$(sed -n 's/^LLAMA_API_KEY=//p;T;q' "$QWEN4INS_ENV_FILE")
   if [[ $QWEN4INS_key =~ ^[0-9a-f]{64}$ ]]; then
     info "Keeping the existing API key"
   else
     info "Generating an API key"
     QWEN4INS_key=$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')
   fi
-  ( umask 027
-    printf 'LLAMA_API_KEY=%s\n' "$QWEN4INS_key" > "$QWEN4INS_ENV_FILE.tmp" )
+  QWEN4INS_API_KEY=$QWEN4INS_key
+  ( umask 077
+    printf 'LLAMA_API_KEY=%s\n' "$QWEN4INS_key" > "$QWEN4INS_ENV_FILE.tmp"
+    printf '# Generated by install-qwen4.sh; changes are overwritten on re-run.\nset $qwen4_bearer "Bearer %s";\n' "$QWEN4INS_key" > "$QWEN4INS_NGINX_KEY_FILE.tmp" )
   chown "root:${QWEN4INS_VAL[USER]}" "$QWEN4INS_ENV_FILE.tmp"
   chmod 0640 "$QWEN4INS_ENV_FILE.tmp"
+  chown root:root "$QWEN4INS_NGINX_KEY_FILE.tmp"
+  chmod 0600 "$QWEN4INS_NGINX_KEY_FILE.tmp"
   mv -f "$QWEN4INS_ENV_FILE.tmp" "$QWEN4INS_ENV_FILE"
-  QWEN4INS_API_KEY=$QWEN4INS_key
+  mv -f "$QWEN4INS_NGINX_KEY_FILE.tmp" "$QWEN4INS_NGINX_KEY_FILE"
 }
 
 # Common systemd sandboxing.
@@ -1354,7 +1421,7 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 EOF
 }
 
-# Print the options of llama-server after --host and --port.
+# Print the options of llama-server after --host.
 #   Engram: --lazy-mode on reads the rows of per_layer_token_embd from the disk on demand
 #   (needs mmap).  "-ot per_layer_token_embd=CPU", which Unsloth's examples add, is not
 #   used: lazy mode already keeps the table off the GPU, and any -ot makes --fit give up
@@ -1384,30 +1451,44 @@ llama_options() {
   echo "$QWEN4INS_o"
 }
 
-# Print the --host value: the TCP addresses and the UNIX socket.
-llama_host() {
-  local QWEN4INS_host=127.0.0.1
-  if [[ ${QWEN4INS_VAL[EXPOSE_LLAMA]} == yes ]]; then
-    if [[ ${QWEN4INS_VAL[INTERFACES]} == all ]]; then
-      QWEN4INS_host=0.0.0.0
-    else
-      QWEN4INS_host="127.0.0.1$(listen_addresses | sed 's/^/,/' | tr -d '\n')"
-    fi
+# nginx is shared with other sites: nginx.conf is not touched, so find out which group
+# its workers run in ("user USER [GROUP];", GROUP defaults to USER) and give that group
+# access to the socket of llama-server (see write_unit).  Sets QWEN4INS_NGINX_GROUP.
+detect_nginx_group() {
+  local QWEN4INS_conf QWEN4INS_line QWEN4INS_user="" QWEN4INS_group="" QWEN4INS_rest=""
+  # nginx -T fails if the configuration is invalid (e.g. a stale address in a site).
+  QWEN4INS_conf=$(nginx -T 2>/dev/null) || QWEN4INS_conf=$(cat /etc/nginx/nginx.conf 2>/dev/null) || QWEN4INS_conf=""
+  QWEN4INS_line=$(sed -n 's/^[[:space:]]*user[[:space:]]\+\([^;#]*\);.*/\1/p;T;q' <<<"$QWEN4INS_conf")
+  read -r QWEN4INS_user QWEN4INS_group QWEN4INS_rest <<<"$QWEN4INS_line" || true
+  if [[ -z $QWEN4INS_user ]]; then
+    warn "could not find the \"user\" directive of nginx; assuming group $QWEN4INS_NGINX_GROUP"
+    return 0
   fi
-  echo "$QWEN4INS_host,$QWEN4INS_SOCKET"
+  QWEN4INS_NGINX_GROUP=${QWEN4INS_group:-$QWEN4INS_user}
+  getent group "$QWEN4INS_NGINX_GROUP" >/dev/null \
+    || die "nginx is configured to run in group $QWEN4INS_NGINX_GROUP, which does not exist (see the \"user\" directive in /etc/nginx/nginx.conf)"
+  [[ $QWEN4INS_NGINX_GROUP == www-data ]] || info "nginx runs in group $QWEN4INS_NGINX_GROUP; the socket of llama-server is made accessible to it"
 }
 
 write_unit() {
-  local QWEN4INS_u=${QWEN4INS_VAL[USER]} QWEN4INS_d=${QWEN4INS_VAL[DESTDIR]} QWEN4INS_groups="" QWEN4INS_g QWEN4INS_gpu_env QWEN4INS_env_file=""
+  local QWEN4INS_u=${QWEN4INS_VAL[USER]} QWEN4INS_d=${QWEN4INS_VAL[DESTDIR]} QWEN4INS_groups="" QWEN4INS_g QWEN4INS_gpu_env
   if [[ ${QWEN4INS_VAL[BACKEND]} != cpu ]]; then
     for QWEN4INS_g in video render; do getent group "$QWEN4INS_g" >/dev/null && QWEN4INS_groups+=" $QWEN4INS_g"; done
   fi
+  QWEN4INS_groups+=" $QWEN4INS_NGINX_GROUP"
   QWEN4INS_gpu_env=$(gpu_environment)
-  # The API key reaches llama-server through its environment (LLAMA_API_KEY), never
-  # through the command line.  Not exposed: no key, also when the file is kept.
-  [[ ${QWEN4INS_VAL[EXPOSE_LLAMA]} != yes ]] || QWEN4INS_env_file=$QWEN4INS_ENV_FILE
   info "Writing the systemd unit"
 
+  # llama-server listens on the UNIX socket only (--host with a path, no TCP port), and
+  # always with the API key, which reaches it through its environment (LLAMA_API_KEY),
+  # never through the command line.
+  # Socket: llama-server creates it with the umask of the unit (0007: owner and group may
+  # connect) and in the group of the service user.  The last ExecStartPost gives it to the
+  # group of the nginx workers, which the service user can do because that group is one of
+  # its SupplementaryGroups.  So the service user, the nginx workers and root can connect,
+  # nobody else, although everybody can enter the runtime directory.  (The directory itself
+  # cannot be given to another group: systemd sets its owner, group and mode again before
+  # every command of the unit.)
   # ExecStartPost keeps the unit "activating" until the model is loaded (/health returns
   # 200), so that "systemctl start" returns, and units ordered After= this one start, only
   # when llama-server has taken its memory.  systemd waits for ExecStartPost even after the
@@ -1430,15 +1511,17 @@ Type=simple
 User=$QWEN4INS_u
 Group=$QWEN4INS_u
 ${QWEN4INS_groups:+SupplementaryGroups=${QWEN4INS_groups# }
-}${QWEN4INS_env_file:+EnvironmentFile=$QWEN4INS_env_file
-}Environment=XDG_CACHE_HOME=/var/cache/$QWEN4INS_APP_NAME
+}EnvironmentFile=$QWEN4INS_ENV_FILE
+Environment=XDG_CACHE_HOME=/var/cache/$QWEN4INS_APP_NAME
 ${QWEN4INS_gpu_env:+$QWEN4INS_gpu_env
 }CacheDirectory=$QWEN4INS_APP_NAME
 RuntimeDirectory=$QWEN4INS_APP_NAME-llama
-RuntimeDirectoryMode=0750
+RuntimeDirectoryMode=0755
+UMask=0007
 ExecStartPre=/usr/bin/rm -f $QWEN4INS_SOCKET
-ExecStart=$QWEN4INS_d/llama.cpp/current/llama-server --model $QWEN4INS_d/models/$(first_gguf) --host $(llama_host) --port ${QWEN4INS_VAL[LLAMA_PORT]} $(llama_options)
+ExecStart=$QWEN4INS_d/llama.cpp/current/llama-server --model $QWEN4INS_d/models/$(first_gguf) --host $QWEN4INS_SOCKET $(llama_options)
 ExecStartPost=/bin/sh -c 'while kill -0 "\$MAINPID" 2>/dev/null; do [ "\$(/usr/bin/curl -s -o /dev/null -w %%{http_code} --max-time 5 --unix-socket $QWEN4INS_SOCKET http://localhost/health)" = 200 ] && exit 0; sleep 1; done; echo "llama-server exited before the model was loaded" >&2; exit 1'
+ExecStartPost=/usr/bin/chgrp $QWEN4INS_NGINX_GROUP $QWEN4INS_SOCKET
 Restart=on-failure
 RestartSec=5
 TimeoutStartSec=infinity
@@ -1448,6 +1531,116 @@ $(hardening)
 WantedBy=multi-user.target
 EOF
   chmod 0644 "$QWEN4INS_UNIT_DIR/$QWEN4INS_UNIT"
+}
+
+# Print the nginx site.  Every request is passed on to llama-server, which always demands
+# the API key (except for /health and the files of the chat page): coding agents and all
+# other clients must send it.  Unless --web-api-key is given, nginx adds the key to the
+# requests of the chat page, which it recognises by what a browser sends when a page asks
+# its own server for something:
+#   Sec-Fetch-Site: same-origin          (browsers send Sec-Fetch-* only to HTTPS and localhost)
+#   or an Origin equal to the Host       (sent with POST requests)
+#   or no Origin and a Referer on Host   (GET requests)
+# A page of another site does not get the key.  Other clients can forge these headers.
+# llama-server takes the key from Authorization first, so X-Api-Key needs no handling.
+# shellcheck disable=SC2016
+nginx_site() {
+  local QWEN4INS_port=${QWEN4INS_VAL[WEB_PORT]} QWEN4INS_web=${QWEN4INS_VAL[WEB_API_KEY]} QWEN4INS_listen QWEN4INS_a
+  if [[ ${QWEN4INS_VAL[INTERFACES]} == all ]]; then
+    QWEN4INS_listen="    listen $QWEN4INS_port;"
+    [[ ! -e /proc/net/if_inet6 ]] || QWEN4INS_listen+=$'\n'"    listen [::]:$QWEN4INS_port;"
+  else
+    QWEN4INS_listen="    listen 127.0.0.1:$QWEN4INS_port;"
+    [[ ! -e /proc/net/if_inet6 ]] || QWEN4INS_listen+=$'\n'"    listen [::1]:$QWEN4INS_port;"
+    while read -r QWEN4INS_a; do
+      [[ -n $QWEN4INS_a ]] || continue
+      if [[ $QWEN4INS_a == *:* ]]; then QWEN4INS_listen+=$'\n'"    listen [$QWEN4INS_a]:$QWEN4INS_port;"
+      else QWEN4INS_listen+=$'\n'"    listen $QWEN4INS_a:$QWEN4INS_port;"; fi
+    done <<<"$(listen_addresses)"
+  fi
+
+  echo "# Generated by install-qwen4.sh; changes are overwritten on re-run."
+  echo "# API key: web page $(key_label "$QWEN4INS_web"), agents and all other clients required."
+  if [[ $QWEN4INS_web != yes ]]; then
+    cat <<'EOF'
+
+# 1 = the request comes from the chat page of this site.
+map "$http_sec_fetch_site|$http_origin|$http_host|$http_referer" $qwen4_from_page {
+    default 0;
+    "~^same-origin\|" 1;
+    "~^\|https?://([^|/]+)\|\1\|" 1;
+    "~^\|\|([^|/]+)\|https?://\1/" 1;
+}
+# The Authorization header for llama-server: the API key for the chat page, otherwise
+# what the client sent.
+map $qwen4_from_page $qwen4_authorization {
+    default $http_authorization;
+    1 $qwen4_bearer;
+}
+EOF
+  fi
+  cat <<EOF
+
+server {
+$QWEN4INS_listen
+    server_name _;
+
+    # Pictures are sent inline.
+    client_max_body_size 256m;
+    # Streamed answers; long generations (llama-server's own timeout is 3600 seconds).
+    proxy_buffering off;
+    proxy_read_timeout 3660s;
+    proxy_send_timeout 3660s;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_set_header Host \$http_host;
+EOF
+  if [[ $QWEN4INS_web != yes ]]; then
+    cat <<EOF
+
+    # Defines \$qwen4_bearer ("Bearer <API key>"); readable by root only.
+    include $QWEN4INS_NGINX_KEY_FILE;
+    proxy_set_header Authorization \$qwen4_authorization;
+EOF
+  fi
+  cat <<EOF
+
+    # llama-server: the chat page, /health and both APIs.
+    location / {
+        proxy_pass http://unix:$QWEN4INS_SOCKET;
+    }
+}
+EOF
+}
+
+# Only our own site file is written.  If nginx rejects the result, the previous state is
+# restored, so that a broken site of ours never blocks reloads for the other sites.
+write_nginx() {
+  local QWEN4INS_backup="" QWEN4INS_had_link=no QWEN4INS_out
+  [[ -e $QWEN4INS_NGINX_LINK || -L $QWEN4INS_NGINX_LINK ]] && QWEN4INS_had_link=yes
+  if [[ -f $QWEN4INS_NGINX_SITE ]]; then
+    QWEN4INS_backup=$(mktemp "$QWEN4INS_NGINX_SITE.XXXXXX")
+    cp -p "$QWEN4INS_NGINX_SITE" "$QWEN4INS_backup"
+  fi
+  info "Writing nginx site configuration"
+  nginx_site > "$QWEN4INS_NGINX_SITE"
+  chmod 0644 "$QWEN4INS_NGINX_SITE"
+  ln -sfn "$QWEN4INS_NGINX_SITE" "$QWEN4INS_NGINX_LINK"
+  if QWEN4INS_out=$(nginx -t 2>&1); then
+    [[ -z $QWEN4INS_backup ]] || rm -f "$QWEN4INS_backup"
+    return 0
+  fi
+  printf '%s\n' "$QWEN4INS_out" >&2
+  if [[ -n $QWEN4INS_backup ]]; then
+    mv -f "$QWEN4INS_backup" "$QWEN4INS_NGINX_SITE"
+  else
+    rm -f "$QWEN4INS_NGINX_SITE"
+  fi
+  [[ $QWEN4INS_had_link == yes ]] || rm -f "$QWEN4INS_NGINX_LINK"
+  if nginx -t >/dev/null 2>&1; then
+    die "nginx rejected the new site configuration (see above); the previous nginx configuration was restored"
+  fi
+  die "nginx configuration test failed (see above), also without the changes of this installer; fix the nginx configuration and re-run"
 }
 
 # unit_in_use UNIT: is a unit of another installer running, starting, waiting for its
@@ -1484,7 +1677,7 @@ disable_exclusive_units() {
 }
 
 start_services() {
-  info "Starting the service"
+  info "Starting services"
   systemctl daemon-reload
   systemctl enable "$QWEN4INS_UNIT"
   # The start job of the unit ends only when the model is loaded (ExecStartPost), so it is
@@ -1498,6 +1691,22 @@ start_services() {
     info "$QWEN4INS_PLAMO_UNIT is still loading its model; $QWEN4INS_UNIT is started when it has finished"
   fi
   systemctl start --no-block "$QWEN4INS_UNIT"
+  # nginx is shared with other sites: reload instead of restart, and change its state
+  # (enabled / running) only when needed, telling the administrator about it.  It answers
+  # 502 until llama-server has created its socket.
+  if ! systemctl is-enabled --quiet nginx.service 2>/dev/null; then
+    warn "nginx.service was not enabled; enabling it (it will serve all enabled sites at boot)"
+    systemctl enable nginx.service
+  fi
+  if systemctl is-active --quiet nginx.service; then
+    systemctl reload nginx.service
+  else
+    warn "nginx.service was not running; starting it (it serves all enabled sites)"
+    systemctl start nginx.service || {
+      journalctl -u nginx.service -n 30 --no-pager >&2 || true
+      die "failed to start nginx.service"
+    }
+  fi
 }
 
 # --------------------------------------------------------------------- ufw
@@ -1509,11 +1718,10 @@ ufw_active() {
   grep -q '^Status: active$' <<<"$QWEN4INS_status"
 }
 
-# Print the ufw rules needed (none unless llama-server is exposed): PORT, or
-# PORT@INTERFACE when the interfaces are restricted.
+# Print the ufw rules needed for the web server: PORT, or PORT@INTERFACE when the
+# interfaces are restricted.  llama-server itself has no TCP port.
 ufw_wanted_rules() {
-  local QWEN4INS_ifc QWEN4INS_p=${QWEN4INS_VAL[LLAMA_PORT]}
-  [[ ${QWEN4INS_VAL[EXPOSE_LLAMA]} == yes ]] || return 0
+  local QWEN4INS_ifc QWEN4INS_p=${QWEN4INS_VAL[WEB_PORT]}
   if [[ ${QWEN4INS_VAL[INTERFACES]} == all ]]; then
     echo "$QWEN4INS_p"
   else
@@ -1562,7 +1770,6 @@ ufw_rule_args() {
 prompt_ufw() {
   local QWEN4INS_ports
   [[ -z $QWEN4INS_OPEN_PORTS && $QWEN4INS_INTERACTIVE == yes && $QWEN4INS_ASSUME_YES != yes ]] || return 0
-  [[ ${QWEN4INS_VAL[EXPOSE_LLAMA]} == yes ]] || return 0
   ufw_active || return 0
   QWEN4INS_ports=$(ufw_closed_ports | paste -sd' ' -)
   [[ -n $QWEN4INS_ports ]] || return 0
@@ -1576,7 +1783,6 @@ prompt_ufw() {
 
 ufw_label() {
   local QWEN4INS_ports
-  if [[ ${QWEN4INS_VAL[EXPOSE_LLAMA]} != yes ]]; then echo "no (llama-server is not exposed)"; return 0; fi
   if ! ufw_active; then echo "no (ufw is not active)"; return 0; fi
   QWEN4INS_ports=$(ufw_closed_ports | paste -sd' ' -)
   # shellcheck disable=SC2086
@@ -1592,8 +1798,8 @@ configure_ufw() {
   local QWEN4INS_ports QWEN4INS_p QWEN4INS_wanted QWEN4INS_kept=""
   QWEN4INS_UFW_RULES=${QWEN4INS_SAVED[UFW_RULES]:-}
   ufw_active || return 0
-  # Remove rules this installer added earlier that are no longer wanted (another port, a
-  # rule for all interfaces after restricting the interfaces, or not exposed any more).
+  # Remove rules this installer added earlier that are no longer wanted (another port,
+  # or a rule for all interfaces after restricting the interfaces).
   QWEN4INS_wanted=" $(ufw_wanted_rules | paste -sd' ' -) "
   for QWEN4INS_p in $QWEN4INS_UFW_RULES; do
     if [[ $QWEN4INS_wanted == *" $QWEN4INS_p "* ]]; then
@@ -1605,10 +1811,9 @@ configure_ufw() {
     fi
   done
   QWEN4INS_UFW_RULES=$QWEN4INS_kept
-  [[ ${QWEN4INS_VAL[EXPOSE_LLAMA]} == yes ]] || return 0
   QWEN4INS_ports=$(ufw_closed_ports | paste -sd' ' -)
   if [[ -z $QWEN4INS_ports ]]; then
-    info "ufw already allows the llama-server port"
+    info "ufw already allows the web server port"
     return 0
   fi
   # shellcheck disable=SC2086
@@ -1641,25 +1846,22 @@ save_config() {
 
 # -------------------------------------------------------------------- tests
 
-# api_curl [curl options...] URL: curl to llama-server, with the API key when there is
-# one.  The key is given to curl on standard input, not on its command line.
+# api_curl [curl options...] URL: curl with the API key.  The key is given to curl on
+# standard input, not on its command line.
 api_curl() {
-  if [[ -n $QWEN4INS_API_KEY ]]; then
-    curl --config - "$@" <<<"header = \"Authorization: Bearer $QWEN4INS_API_KEY\""
-  else
-    curl "$@"
-  fi
+  curl --config - "$@" <<<"header = \"Authorization: Bearer $QWEN4INS_API_KEY\""
 }
 
 unit_prop() { systemctl show -p "$1" --value "$QWEN4INS_UNIT" 2>/dev/null || true; }
 
-# llama-server opens its port only when the model is loaded.
+# llama-server creates its socket only when the model is loaded.  It is asked through the
+# socket, not through nginx, so that a problem of nginx is not taken for one of llama-server.
 wait_health() {
-  local QWEN4INS_base="http://127.0.0.1:${QWEN4INS_VAL[LLAMA_PORT]}" QWEN4INS_limit=$QWEN4INS_HEALTH_TIMEOUT QWEN4INS_start QWEN4INS_code QWEN4INS_active QWEN4INS_props QWEN4INS_queued=0
+  local QWEN4INS_limit=$QWEN4INS_HEALTH_TIMEOUT QWEN4INS_start QWEN4INS_code QWEN4INS_active QWEN4INS_props QWEN4INS_queued=0
   info "Waiting for llama-server to load the model (up to ${QWEN4INS_limit}s)"
   QWEN4INS_start=$SECONDS
   while :; do
-    QWEN4INS_code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$QWEN4INS_base/health" || true)
+    QWEN4INS_code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 --unix-socket "$QWEN4INS_SOCKET" http://localhost/health || true)
     [[ $QWEN4INS_code == 200 ]] && break
     QWEN4INS_active=$(unit_prop ActiveState)
     if [[ $QWEN4INS_active == inactive && -n $(unit_prop Job) && $(unit_prop NRestarts) == 0 ]]; then
@@ -1692,7 +1894,7 @@ wait_health() {
   [[ $(unit_prop ActiveState) == active ]] \
     || warn "$QWEN4INS_UNIT is still \"$(unit_prop ActiveState)\" although llama-server answers (see journalctl -u $QWEN4INS_UNIT)"
   info "llama-server is ready ($((SECONDS - QWEN4INS_start))s)"
-  QWEN4INS_props=$(api_curl -s --max-time 10 "$QWEN4INS_base/props" || true)
+  QWEN4INS_props=$(api_curl -s --max-time 10 --unix-socket "$QWEN4INS_SOCKET" http://localhost/props || true)
   QWEN4INS_N_CTX=$(grep -o '"n_ctx":[0-9]*' <<<"$QWEN4INS_props" | sed -n '1{s/.*://p}' || true)
   QWEN4INS_N_SLOTS=$(grep -o '"total_slots":[0-9]*' <<<"$QWEN4INS_props" | sed -n '1{s/.*://p}' || true)
   info "Context size: ${QWEN4INS_N_CTX:-unknown} tokens, shared by ${QWEN4INS_N_SLOTS:-?} slot(s)"
@@ -1743,18 +1945,32 @@ report_gpus() {
     || warn "llama-server uses GPU(s) ${QWEN4INS_used:-unknown}, but ${QWEN4INS_expected//,/, } were selected"
 }
 
+# http_code URL [curl options...]: print the HTTP status of a GET.
+http_code() {
+  local QWEN4INS_url=$1
+  shift
+  curl -s -o /dev/null -w '%{http_code}' --max-time 20 "$@" "$QWEN4INS_url" || true
+}
+
 # expect_code DESCRIPTION EXPECTED CODE
 expect_code() {
   [[ $3 == "$2" ]] || die "test failed: $1: HTTP ${3:-none}, expected $2"
   info "Test passed: $1 (HTTP $3)"
 }
 
-# chat_test DESCRIPTION PATH BODY PATTERN: POST a short request and check that the answer
-# is HTTP 200 and matches PATTERN.
+# chat_test DESCRIPTION PATH BODY PATTERN [page]: POST a short request through the web
+# server and check that the answer is HTTP 200 and matches PATTERN.  The request carries
+# the API key, or, with "page", what the chat page sends instead (an Origin equal to the
+# Host).
 chat_test() {
-  local QWEN4INS_out QWEN4INS_code
-  QWEN4INS_out=$(api_curl -s -w '\n%{http_code}' --max-time 600 -H 'Content-Type: application/json' -d "$3" \
-    "http://127.0.0.1:${QWEN4INS_VAL[LLAMA_PORT]}$2") || die "cannot connect to llama-server on port ${QWEN4INS_VAL[LLAMA_PORT]}"
+  local QWEN4INS_base="http://127.0.0.1:${QWEN4INS_VAL[WEB_PORT]}" QWEN4INS_out QWEN4INS_code
+  if [[ ${5:-} == page ]]; then
+    QWEN4INS_out=$(curl -s -w '\n%{http_code}' --max-time 600 -H 'Content-Type: application/json' -H "Origin: $QWEN4INS_base" -d "$3" \
+      "$QWEN4INS_base$2") || die "cannot connect to the web server on port ${QWEN4INS_VAL[WEB_PORT]}"
+  else
+    QWEN4INS_out=$(api_curl -s -w '\n%{http_code}' --max-time 600 -H 'Content-Type: application/json' -d "$3" \
+      "$QWEN4INS_base$2") || die "cannot connect to the web server on port ${QWEN4INS_VAL[WEB_PORT]}"
+  fi
   QWEN4INS_code=${QWEN4INS_out##*$'\n'}; QWEN4INS_out=${QWEN4INS_out%$'\n'*}
   [[ $QWEN4INS_code == 200 ]] || die "test failed: $1: HTTP $QWEN4INS_code: ${QWEN4INS_out:0:500}"
   [[ $QWEN4INS_out =~ $4 ]] || die "test failed: $1: unexpected answer: ${QWEN4INS_out:0:500}"
@@ -1762,21 +1978,30 @@ chat_test() {
 }
 
 smoke_test() {
-  local QWEN4INS_base="http://127.0.0.1:${QWEN4INS_VAL[LLAMA_PORT]}" QWEN4INS_ask
+  local QWEN4INS_base="http://127.0.0.1:${QWEN4INS_VAL[WEB_PORT]}" QWEN4INS_ask QWEN4INS_want
   wait_health
+  info "Testing through the web server (port ${QWEN4INS_VAL[WEB_PORT]})"
+  expect_code "/health" 200 "$(http_code "$QWEN4INS_base/health")"
   # The chat page is served compressed only.
-  expect_code "chat page" 200 "$(curl -s --compressed -o /dev/null -w '%{http_code}' --max-time 20 "$QWEN4INS_base/" || true)"
-  if [[ ${QWEN4INS_VAL[EXPOSE_LLAMA]} == yes ]]; then
-    expect_code "a request without the API key is refused" 401 "$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 "$QWEN4INS_base/v1/models" || true)"
-    expect_code "a request with the API key is accepted" 200 "$(api_curl -s -o /dev/null -w '%{http_code}' --max-time 20 "$QWEN4INS_base/v1/models" || true)"
-  else
-    expect_code "a request without an API key is accepted" 200 "$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 "$QWEN4INS_base/v1/models" || true)"
-  fi
+  expect_code "chat page" 200 "$(http_code "$QWEN4INS_base/" --compressed)"
+  expect_code "a request without the API key is refused" 401 "$(http_code "$QWEN4INS_base/v1/models")"
+  expect_code "a request with the API key is accepted" 200 "$(api_curl -s -o /dev/null -w '%{http_code}' --max-time 20 "$QWEN4INS_base/v1/models" || true)"
+  # What a browser sends when the chat page asks its own server, and when a page of another
+  # site asks this server.
+  QWEN4INS_want=200; [[ ${QWEN4INS_VAL[WEB_API_KEY]} != yes ]] || QWEN4INS_want=401
+  expect_code "a request of the chat page without the API key (web page: $(key_label "${QWEN4INS_VAL[WEB_API_KEY]}"))" "$QWEN4INS_want" \
+    "$(http_code "$QWEN4INS_base/props" -H "Referer: $QWEN4INS_base/")"
+  expect_code "a request of another site's page without the API key is refused" 401 \
+    "$(http_code "$QWEN4INS_base/props" -H "Origin: http://other.invalid" -H "Referer: http://other.invalid/")"
   # The model thinks first, so a short answer may consist of thinking only: both count.
   QWEN4INS_ask="\"model\": \"$QWEN4INS_MODEL_ALIAS\", \"messages\": [{\"role\": \"user\", \"content\": \"Say hello.\"}], \"max_tokens\": 64"
-  info "Requesting a short chat through both APIs"
+  info "Requesting a short chat through both APIs with the API key"
   chat_test "OpenAI-compatible API (/v1/chat/completions)" /v1/chat/completions "{$QWEN4INS_ask}" '"(content|reasoning_content)":"[^"]'
   chat_test "Anthropic-compatible API (/v1/messages)" /v1/messages "{$QWEN4INS_ask}" '"(text|thinking)":"[^"]'
+  if [[ ${QWEN4INS_VAL[WEB_API_KEY]} != yes ]]; then
+    info "Requesting a short chat as the chat page does (without the API key)"
+    chat_test "chat of the web page (/v1/chat/completions)" /v1/chat/completions "{$QWEN4INS_ask}" '"(content|reasoning_content)":"[^"]' page
+  fi
 }
 
 # Print the bytes that deleting a directory or file would free (files that are hard links
@@ -1810,13 +2035,11 @@ cleanup_old_models() {
 }
 
 finish() {
-  local QWEN4INS_ip=127.0.0.1 QWEN4INS_host
-  if [[ ${QWEN4INS_VAL[EXPOSE_LLAMA]} == yes ]]; then
-    QWEN4INS_ip=$(listen_addresses | sed -n '1p')
-    [[ -n $QWEN4INS_ip ]] || QWEN4INS_ip=$(hostname -I 2>/dev/null | awk '{print $1}')
-    [[ $QWEN4INS_ip != *:* ]] || QWEN4INS_ip="[$QWEN4INS_ip]"
-  fi
-  QWEN4INS_host="${QWEN4INS_ip:-<this host>}:${QWEN4INS_VAL[LLAMA_PORT]}"
+  local QWEN4INS_ip QWEN4INS_host
+  QWEN4INS_ip=$(listen_addresses | sed -n '1p')
+  [[ -n $QWEN4INS_ip ]] || QWEN4INS_ip=$(hostname -I 2>/dev/null | awk '{print $1}')
+  [[ $QWEN4INS_ip != *:* ]] || QWEN4INS_ip="[$QWEN4INS_ip]"
+  QWEN4INS_host="${QWEN4INS_ip:-<this host>}:${QWEN4INS_VAL[WEB_PORT]}"
   cat <<EOF
 
 $QWEN4INS_MODEL_NAME (${QWEN4INS_VAL[QUANT]}) with llama.cpp $QWEN4INS_LLAMA_TAG is installed.
@@ -1825,19 +2048,14 @@ $QWEN4INS_MODEL_NAME (${QWEN4INS_VAL[QUANT]}) with llama.cpp $QWEN4INS_LLAMA_TAG
   Anthropic API : http://$QWEN4INS_host        (/v1/messages)
   Model name    : $QWEN4INS_MODEL_ALIAS
   Context       : ${QWEN4INS_N_CTX:-unknown} tokens, shared by ${QWEN4INS_N_SLOTS:-?} slot(s)
-  Service       : $QWEN4INS_UNIT (logs: journalctl -u ${QWEN4INS_UNIT%.service})
+  Services      : $QWEN4INS_UNIT, nginx.service (logs: journalctl -u ${QWEN4INS_UNIT%.service})
   Settings      : $QWEN4INS_CONF_FILE
-EOF
-  if [[ ${QWEN4INS_VAL[EXPOSE_LLAMA]} == yes ]]; then
-    cat <<EOF
-  API key       : required, also for the chat page; show it with
+  API key       : web page $(key_label "${QWEN4INS_VAL[WEB_API_KEY]}"), coding agents required
                   sudo sed -n 's/^LLAMA_API_KEY=//p' $QWEN4INS_ENV_FILE
+                  (coding agents must be given this key)
 EOF
-  else
-    cat <<EOF
-  API key       : none; only clients on this machine can connect
-                  (agents that insist on an API key can be given any non-empty string)
-EOF
+  if [[ ${QWEN4INS_VAL[WEB_API_KEY]} == yes ]]; then
+    echo "                  (the chat page asks for the key: \"Enter API Key\")"
   fi
   echo
   warn_small_context
@@ -1869,8 +2087,10 @@ do_install() {
   prepare_destdir
   install_llama
   install_model
-  write_env_file
+  write_key_files
+  detect_nginx_group
   write_unit
+  write_nginx
   [[ -n ${QWEN4INS_SAVED[DESTDIR]:-} && ${QWEN4INS_SAVED[DESTDIR]} != "${QWEN4INS_VAL[DESTDIR]}" ]] \
     && warn "the previous installation directory ${QWEN4INS_SAVED[DESTDIR]} is no longer used; remove it manually if not needed"
   start_services
@@ -1892,6 +2112,7 @@ do_uninstall() {
   cat <<EOF
 This will stop and remove the $QWEN4INS_MODEL_NAME service and delete:
   $QWEN4INS_UNIT_DIR/$QWEN4INS_UNIT
+  $QWEN4INS_NGINX_SITE (and the link in sites-enabled)
   $QWEN4INS_CONF_DIR (including the API key)
   $QWEN4INS_destdir (llama.cpp and all downloaded GGUF files)
 EOF
@@ -1904,6 +2125,16 @@ EOF
   fi
   systemctl daemon-reload
   systemctl reset-failed "$QWEN4INS_UNIT" 2>/dev/null || true
+
+  info "Removing nginx site"
+  rm -f "$QWEN4INS_NGINX_LINK" "$QWEN4INS_NGINX_SITE"
+  if command -v nginx >/dev/null && systemctl is-active --quiet nginx.service; then
+    if nginx -t >/dev/null 2>&1; then
+      systemctl reload nginx.service
+    else
+      warn "nginx configuration test failed; nginx was not reloaded"
+    fi
+  fi
 
   QWEN4INS_rules=${QWEN4INS_SAVED[UFW_RULES]:-}
   if [[ -n $QWEN4INS_rules ]] && command -v ufw >/dev/null; then
@@ -1928,7 +2159,7 @@ EOF
   cat <<EOF
 
 $QWEN4INS_MODEL_NAME was uninstalled.
-The apt packages and the service user $QWEN4INS_user were kept.
+The apt packages (nginx-full, ...) and the service user $QWEN4INS_user were kept.
 Remove them manually if they are no longer needed, e.g.:
   sudo userdel $QWEN4INS_user
 EOF
